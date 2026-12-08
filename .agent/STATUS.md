@@ -1,5 +1,10 @@
 # Status
 
+*Last updated: 2026-12-08 -- fixed the landing learner's truncated training
+shift, which left doses about 0.045g high, and the recording of failed grinds
+and `completed_at` (AR-084). Next: re-check the landing bias after about 30
+shots (before: mean +0.043g, sd 0.106g, 54% within 0.1g).*
+
 *Last updated: 2026-10-22 (later) -- removed top-up entirely (AR-083): the
 grinder is single-shot, the margins/min-gap/top-up-timeout settings and the
 pre-session offset target are gone, `DosingModelState` is v4 (rate and coast

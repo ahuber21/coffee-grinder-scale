@@ -22,7 +22,7 @@ namespace {
  *  state maps to exactly one display layout (OTA_UPDATE is never assigned here). */
 using DosingState = DisplayMode;
 
-/// A cup-lift swing this large in the delta weight dismisses the finished-dose screen.
+/// A swing this large in the delta weight means the cup was lifted.
 constexpr float kCupLiftDeltaG = 3.0f;
 /// Last-resort cap on any non-idle state, for gaps the per-state timeouts miss.
 constexpr uint32_t kMaxStateDurationMs = 60000;
@@ -74,6 +74,8 @@ bool g_learner_clamped = false;    ///< Whether that shift was cut short by the 
 double g_last_rate_g_s = 0.0;      ///< Blended grind rate at the latest GRINDING sample.
 double g_stop_rate_g_s = 0.0;      ///< Grind rate captured at the stop instant.
 GrindStopReason g_stop_reason = GrindStopReason::TIME_ESTIMATE;
+bool g_grind_stalled = false;  ///< The hard timeout cut a grind that delivered almost nothing.
+SessionOutcome g_session_outcome = SessionOutcome::ABORTED;
 
 /** Current time as seconds since epoch, for the models' recency decay. */
 int64_t nowEpochS() { return static_cast<int64_t>(time(nullptr)); }
@@ -355,28 +357,16 @@ void recordLanding(double observed_coast_g, bool settled_stable) {
        g_landing_learner->residualSd(g_is_double), trained ? "" : " (not trained)");
 }
 
-/**
- * Returns the stop time with the landing learner's shift applied, never
- * further than the clamp from `unlearned_stop_ms`, and records the shift
- * actually applied.
- */
-double learnedStopMs(double unlearned_stop_ms, double coast_estimate) {
-  g_learner_applied_g = 0.0f;
-  g_learner_clamped = false;
-  if (!g_settings.landing_learner_enabled || !std::isfinite(unlearned_stop_ms) ||
-      g_last_rate_g_s <= 0.0) {
-    return unlearned_stop_ms;
-  }
-  double shift_g = g_landing_learner->predict(g_is_double, g_last_rate_g_s);
-  double learned_ms = g_main_grind_model->predictStopTimeMsWithCoast(
-      g_target_grams, coast_estimate + shift_g);
-  double clamp_ms = g_settings.landing_learner_clamp_ms;
-  double clamped_ms = std::max(unlearned_stop_ms - clamp_ms,
-                               std::min(learned_ms, unlearned_stop_ms + clamp_ms));
-  g_learner_clamped = clamped_ms != learned_ms;
-  g_learner_applied_g =
-      static_cast<float>((unlearned_stop_ms - clamped_ms) * g_last_rate_g_s / 1000.0);
-  return clamped_ms;
+/** The stop time with the landing learner's shift applied; records the shift for training. */
+double learnedStopMs(double coast_estimate) {
+  double shift_g = g_settings.landing_learner_enabled
+                       ? g_landing_learner->predict(g_is_double, g_last_rate_g_s)
+                       : 0.0;
+  LearnedStop plan = planLearnedStop(*g_main_grind_model, g_target_grams, coast_estimate, shift_g,
+                                     g_settings.landing_learner_clamp_ms);
+  g_learner_applied_g = static_cast<float>(plan.shift_g);
+  g_learner_clamped = plan.clamped;
+  return plan.stop_ms;
 }
 
 /** Cuts the grinder and moves to STOPPING, recording which condition fired and the model's state. */
@@ -395,7 +385,13 @@ void stopGrinding(const ScaleSample &s, uint32_t runtime_ms, GrindStopReason rea
   g_weight_at_relay_off = g_grams_on_grind_start + weight_estimate;
   g_stop_reason = reason;
   g_stop_rate_g_s = g_last_rate_g_s;
-  g_main_grind_model->finalizeSession(nowEpochS());
+  g_grind_stalled = reason == GrindStopReason::SAFETY_TIMEOUT &&
+                    isStalledGrind(weight_estimate, g_target_grams);
+  if (!g_grind_stalled) {
+    g_main_grind_model->finalizeSession(nowEpochS());
+  }
+  g_session_outcome = reason == GrindStopReason::SAFETY_TIMEOUT ? SessionOutcome::TIMED_OUT
+                                                                : SessionOutcome::COMPLETED;
   sendProgressTelemetry(reason, static_cast<float>(s.grams - g_grams_on_grind_start),
                         weight_estimate);
   transitionTo(DosingState::STOPPING);
@@ -408,10 +404,8 @@ void handleGrindingSample(const ScaleSample &s) {
 
   // The model works in delta space, so the target is used as-is.
   double coast_estimate = g_coast_model->currentCoastEstimate();
-  double unlearned_stop_ms =
-      g_main_grind_model->predictStopTimeMsWithCoast(g_target_grams, coast_estimate);
   g_last_rate_g_s = g_main_grind_model->currentRateEstimate();
-  double predicted_stop_ms = learnedStopMs(unlearned_stop_ms, coast_estimate);
+  double predicted_stop_ms = learnedStopMs(coast_estimate);
 
   // The fallback deliberately ignores s.stable: the relay is always on here.
   bool time_estimate_fired = runtime_ms >= predicted_stop_ms;
@@ -516,6 +510,9 @@ void handleButtonPress(const ButtonPress &press) {
       if (press.button == ButtonId::BACK) {
         // Stop at once; a cancel never queues behind anything.
         grinderRelay(false);
+        g_session_outcome = SessionOutcome::ABORTED;
+        // A cancel has no relay-off reading, so the baseline stands in as the cup-removal reference.
+        g_weight_at_relay_off = g_grams_on_grind_start;
         transitionTo(DosingState::FINALIZE);
       }
       break;
@@ -551,6 +548,11 @@ void updateTare() {
   transitionTo(DosingState::GRINDING);
 }
 
+/** True if the weight has since fallen far below its relay-off value. */
+bool cupRemovedSinceRelayOff() {
+  return g_have_sample && g_weight_at_relay_off - g_last_sample.grams >= kCupLiftDeltaG;
+}
+
 /** STOPPING: waits for the post-grind coast to settle, then records it and finishes the dose. */
 void updateStopping() {
   // Bounded wait: the coast trains the stop-time model, so a transient reading would bias it.
@@ -558,8 +560,11 @@ void updateStopping() {
     return;
   }
   double observed_coast = g_last_sample.grams - g_weight_at_relay_off;
-  g_coast_model->recordCoast(observed_coast, nowEpochS());
-  recordLanding(observed_coast, g_last_sample.stable);
+  // A stalled grind or a missing cup leaves nothing to measure.
+  if (!g_grind_stalled && !cupRemovedSinceRelayOff()) {
+    g_coast_model->recordCoast(observed_coast, nowEpochS());
+    recordLanding(observed_coast, g_last_sample.stable);
+  }
   sendTelemetry(TelemetryType::FINALIZE, g_last_sample.grams - g_grams_on_grind_start, g_target_grams);
   transitionTo(DosingState::FINALIZE);
 }
@@ -581,7 +586,15 @@ void latchFinalWeight() {
   logLine("FINALIZE latch: sample=%.4fg baseline=%.4fg delta=%.4fg",
        g_have_sample ? g_last_sample.grams : 0.0f, g_grams_on_grind_start,
        g_finalize_latched_delta);
-  sendTelemetry(TelemetryType::COMPLETE, g_finalize_latched_delta, g_target_grams);
+  if (g_session_outcome != SessionOutcome::ABORTED && cupRemovedSinceRelayOff()) {
+    g_session_outcome = SessionOutcome::ABORTED;
+  }
+  TelemetryEvent ev = makeEvent(TelemetryType::COMPLETE);
+  ev.grams = g_finalize_latched_delta;
+  ev.target_grams = g_target_grams;
+  ev.outcome = g_session_outcome;
+  ev.final_weight_valid = !cupRemovedSinceRelayOff();
+  sendEvent(ev);
   g_last_coffee_ms = millis();
   g_finalize_done = true;
 }

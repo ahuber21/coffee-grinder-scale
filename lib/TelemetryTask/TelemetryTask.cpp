@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstring>
 #include <esp_system.h>
-#include <time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -30,7 +29,7 @@
  *   RAW_SAMPLE   POST  /raw_samples  handled, but Dosing task does not emit it yet
  *   LANDING      PATCH /sessions     settled weight, coast and learner correction
  *   MODEL_STATE  POST  /model_snapshots  the model parameters after a session (none at boot)
- *   FINALIZE     none                marks a normal finish, so COMPLETE can tell it from an abort
+ *   FINALIZE     none                WebSocket only
  *   COMPLETE     PATCH /sessions     final weight and outcome
  *
  * Only one session is in flight at a time (Dosing task owns the relay),
@@ -49,7 +48,6 @@ constexpr const char *kModelVersion = "ModelV4";
 bool g_session_open = false;
 char g_session_uuid[37] = {0};  ///< 8-4-4-4-12 hex digits plus NUL.
 float g_main_grind_weight_before = 0.0f;
-bool g_finalize_seen = false;
 
 /** Fills `out` with a random UUIDv4 string, for a new session's PostgREST id. */
 void makeUuidV4(char out[37]) {
@@ -102,16 +100,6 @@ bool postgrestRequest(const char *method, const String &path, const String &body
   return ok;
 }
 
-/** Current UTC time as an ISO-8601 timestamp string. */
-String isoTimestampNowUtc() {
-  time_t now = time(nullptr);
-  struct tm tm_val;
-  gmtime_r(&now, &tm_val);
-  char ts[32];
-  strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm_val);
-  return String(ts);
-}
-
 // One builder per PostgREST call, matching the schema's columns field for field.
 
 /** TARGET -> POST /sessions: opens a new session with a fresh UUID. */
@@ -119,7 +107,6 @@ void postSessionStart(const TelemetryEvent &ev) {
   makeUuidV4(g_session_uuid);
   g_session_open = true;
   g_main_grind_weight_before = ev.grams;
-  g_finalize_seen = false;
 
   char body[320];
   snprintf(body, sizeof(body),
@@ -239,17 +226,28 @@ void postModelSnapshot(const TelemetryEvent &ev) {
   }
 }
 
+/** Maps a SessionOutcome to the text value v2.sessions.outcome expects. */
+const char *outcomeToString(SessionOutcome outcome) {
+  switch (outcome) {
+    case SessionOutcome::COMPLETED: return "completed";
+    case SessionOutcome::ABORTED: return "aborted";
+    case SessionOutcome::TIMED_OUT: return "timed_out";
+  }
+  return "aborted";
+}
+
 /** COMPLETE -> PATCH /sessions: closes the session out with its outcome. */
 void patchSessionFinal(const TelemetryEvent &ev) {
   if (!g_session_open) return;
 
-  const char *outcome = g_finalize_seen ? "completed" : "aborted";
-  String completed_at = isoTimestampNowUtc();
+  char weight[16] = "null";
+  if (ev.final_weight_valid) snprintf(weight, sizeof(weight), "%.4f", ev.grams);
 
-  char body[256];
+  // "now" is Postgres' own timestamp input, so the database clock dates the row.
+  char body[160];
   snprintf(body, sizeof(body),
-           "{\"final_weight_g\":%.4f,\"outcome\":\"%s\",\"completed_at\":\"%s\"}",
-           ev.grams, outcome, completed_at.c_str());
+           "{\"final_weight_g\":%s,\"outcome\":\"%s\",\"completed_at\":\"now\"}", weight,
+           outcomeToString(ev.outcome));
 
   String path = String("/sessions?session_id=eq.") + g_session_uuid;
   postgrestRequest("PATCH", path, String(body));
@@ -284,9 +282,6 @@ void telemetryTaskFn(void *) {
           break;
         case TelemetryType::TARE_DEBUG:
           postTareDebug(ev);
-          break;
-        case TelemetryType::FINALIZE:
-          g_finalize_seen = true;
           break;
         case TelemetryType::LANDING:
           patchSessionLanding(ev);

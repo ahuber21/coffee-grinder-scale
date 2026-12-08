@@ -374,3 +374,18 @@ double LandingLearner::effectiveSessions(bool is_double) const {
 uint32_t LandingLearner::sessions(bool is_double) const {
   return m_state.mode[is_double ? 1 : 0].n;
 }
+
+LearnedStop planLearnedStop(const MainGrindModel &model, double target_g, double coast_g,
+                            double shift_g, double clamp_ms) {
+  double unlearned_ms = model.predictStopTimeMsWithCoast(target_g, coast_g);
+  double rate = model.currentRateEstimate();
+  if (!std::isfinite(unlearned_ms) || rate <= 0.0) return {unlearned_ms, 0.0, false};
+
+  // Limited in grams: the predicted times collapse onto the latest sample once the weight is crossed.
+  double limit_g = rate * clamp_ms / 1000.0;
+  double applied_g = std::max(-limit_g, std::min(shift_g, limit_g));
+  return {model.predictStopTimeMsWithCoast(target_g, coast_g + applied_g), applied_g,
+          applied_g != shift_g};
+}
+
+bool isStalledGrind(double delivered_g, double target_g) { return delivered_g < 0.5 * target_g; }

@@ -2322,3 +2322,13 @@ Format per entry:
 - **Open**: `CoastModel` still adds each observation's precision without a cap (precision 9023, sd 0.0105 at the flash), the same defect AR-082 fixed for the rate: the coast estimate has effectively stopped adapting. The learner's intercept absorbs a drifting coast meanwhile.
 - **Hard stop**: the fixed 30 s `grinding_timeout_ms` became `grinding_overrun_ms` (default 4000): the grind is cut at target / stored rate + the allowance, so it scales with the dose and cannot run on when the live prediction fails.
 - **Open**: the dose is never verified on a real grind yet; no top-up means a mis-stop is final (the 500 ms clamp bounds the learner, not the unlearned stop).
+
+### AR-084 — Landing learner trained on a truncated shift; failed grinds recorded as completed
+
+- **Area**: lib/DosingModel (`planLearnedStop`, `isStalledGrind`), DosingTask, TelemetryTask, Messages
+- **Status**: fixed in code, host tests pass, firmware builds
+- **Found**: 2026-12-08, over 188 single-shot sessions: final minus requested +0.043g mean, sd 0.106g, 54% within 0.1g, 93% within 0.2g.
+- **What**: the stop fires on the sample where the weight crosses the shifted threshold, so deriving the applied shift from predicted stop times gave `max(remaining weight, 0)` (matched 183/183 sessions). The learner trained on that, leaving about +0.045g of bias. `v2.sessions.learner_correction_g` up to this fix holds the truncated value.
+- **Fix**: the shift is limited in grams (rate times the clamp) and recorded as applied. The persisted learner state is kept and converges from there over a few tens of sessions.
+- **Also fixed**: a hard-timeout grind delivering under half the target no longer trains the rate or coast; sessions end `timed_out` or, with the cup removed, `aborted` with no final weight; `completed_at` is the database's clock (the device never set its own, so rows read 1970).
+- **Open**: confirm on real grinds after about 30 shots. Rows written before the fix keep their 1970 dates and `completed` outcomes. `CoastModel` still has uncapped precision.

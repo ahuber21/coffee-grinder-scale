@@ -359,3 +359,24 @@ class LandingLearner {
   Config m_cfg;
   LandingLearnerState m_state;
 };
+
+/** Where the main grind should stop, and the learner shift that produced it. */
+struct LearnedStop {
+  double stop_ms;
+  double shift_g;  ///< Shift of the stop point, positive = earlier.
+  bool clamped;    ///< The requested shift exceeded the time clamp.
+};
+
+/**
+ * Applies the landing learner's `shift_g` to the stop prediction, limited
+ * to what `clamp_ms` of grinding delivers at the current rate.
+ */
+LearnedStop planLearnedStop(const MainGrindModel &model, double target_g, double coast_g,
+                            double shift_g, double clamp_ms);
+
+/**
+ * True if a grind cut off by the hard timeout delivered so little that the
+ * beans ran out or the chute blocked, so it says nothing about the grinder.
+ * A merely slow grind delivers more and must keep training the rate.
+ */
+bool isStalledGrind(double delivered_g, double target_g);

@@ -522,6 +522,59 @@ void test_landing_learner_params_describe_the_fit_that_predict_uses(void) {
   TEST_ASSERT_EQUAL_UINT32(0, l.params(false).sessions);
 }
 
+/** Grinds on discrete samples until the planned stop fires, returning that plan. */
+static LearnedStop grindUntilStop(MainGrindModel &model, double target_g, double coast_g,
+                                  double shift_g, double step_ms, double &weight_g) {
+  model.startSession();
+  LearnedStop plan{};
+  for (double t = step_ms; t < 40000.0; t += step_ms) {
+    weight_g = t / 1000.0;  // 1 g/s
+    model.addSample(t, weight_g);
+    plan = planLearnedStop(model, target_g, coast_g, shift_g, 500.0);
+    if (t >= plan.stop_ms) break;
+  }
+  return plan;
+}
+
+void test_planned_stop_reports_the_whole_shift_when_the_weight_crosses_it() {
+  MainGrindModel model(makeDefaultDosingModelState());
+  double weight = 0.0;
+  LearnedStop plan = grindUntilStop(model, 18.0, 0.3, 0.07, 100.0, weight);
+  TEST_ASSERT_DOUBLE_WITHIN(1e-9, 0.07, plan.shift_g);
+  TEST_ASSERT_FALSE(plan.clamped);
+}
+
+void test_stalled_grind_is_distinguished_from_a_slow_one() {
+  TEST_ASSERT_TRUE(isStalledGrind(2.9, 9.5));
+  TEST_ASSERT_FALSE(isStalledGrind(7.5, 9.5));
+}
+
+void test_planned_stop_limits_the_shift_to_the_time_clamp() {
+  MainGrindModel model(makeDefaultDosingModelState());
+  double weight = 0.0;
+  LearnedStop plan = grindUntilStop(model, 18.0, 0.3, 2.0, 100.0, weight);
+  TEST_ASSERT_TRUE(plan.clamped);
+  TEST_ASSERT_DOUBLE_WITHIN(0.05, 0.5 * model.currentRateEstimate(), plan.shift_g);
+}
+
+void test_learner_in_the_stop_loop_removes_a_constant_bias() {
+  MainGrindModel model(makeDefaultDosingModelState());
+  LandingLearner learner(makeDefaultLandingLearnerState());
+  const double target = 18.0, coast_estimate = 0.3, real_coast = 0.4;
+  double error_sum = 0.0;
+  for (int i = 0; i < 400; ++i) {
+    // The sample period varies so the threshold is crossed at differing depths.
+    double step_ms = 87.0 + (i % 17);
+    double weight = 0.0;
+    double shift = learner.predict(true, 1.0);
+    LearnedStop plan = grindUntilStop(model, target, coast_estimate, shift, step_ms, weight);
+    double error = weight + real_coast - target;
+    learner.record(true, 1.0, error + plan.shift_g);
+    if (i >= 200) error_sum += error;
+  }
+  TEST_ASSERT_DOUBLE_WITHIN(0.02, 0.0, error_sum / 200.0);
+}
+
 int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
@@ -566,6 +619,10 @@ int main(int argc, char **argv) {
   RUN_TEST(test_landing_learner_state_roundtrips_through_byte_copy);
   RUN_TEST(test_landing_learner_forgets_old_evidence);
   RUN_TEST(test_landing_learner_params_describe_the_fit_that_predict_uses);
+  RUN_TEST(test_planned_stop_reports_the_whole_shift_when_the_weight_crosses_it);
+  RUN_TEST(test_planned_stop_limits_the_shift_to_the_time_clamp);
+  RUN_TEST(test_learner_in_the_stop_loop_removes_a_constant_bias);
+  RUN_TEST(test_stalled_grind_is_distinguished_from_a_slow_one);
 
   return UNITY_END();
 }

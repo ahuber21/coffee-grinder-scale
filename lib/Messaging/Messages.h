@@ -96,6 +96,9 @@ enum class TelemetryType : uint8_t {
 /** Which of GRINDING's three stop conditions actually fired -- PROGRESS only. */
 enum class GrindStopReason : uint8_t { TIME_ESTIMATE, RAW_WEIGHT_FALLBACK, SAFETY_TIMEOUT };
 
+/** How a session ended, as v2.sessions.outcome records it. */
+enum class SessionOutcome : uint8_t { COMPLETED, ABORTED, TIMED_OUT };
+
 /**
  * One telemetry event, forwarded to PostgREST and the WS broadcast
  * queue. Field usage varies by `type` -- see the per-field comments
@@ -116,6 +119,10 @@ struct TelemetryEvent {
   /// PROGRESS only: which stop condition fired, and the model's weight estimate then (delta space).
   GrindStopReason stop_reason;
   float weight_estimate_g;
+
+  /// COMPLETE only: `grams` is no dose weight when the cup was already gone.
+  SessionOutcome outcome;
+  bool final_weight_valid;
 
   /// MODEL_STATE only: the persisted model parameters as standard deviations, sent at boot and after each session.
   float rate_hat_g_s;
