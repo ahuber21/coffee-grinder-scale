@@ -1,5 +1,13 @@
 # Status
 
+*Last updated: 2026-12-28 -- network dose requests are started or refused
+(AR-085): accepted in IDLE and SCREENSAVER, otherwise "device busy" (HTTP 409,
+or a `/ws` error), also during an OTA flash. Host tests (51) and firmware build
+pass; flashed over WiFi, live settings and model parameters unchanged, backup in
+`.agent/backups/`. No dose request was sent to the device, so neither path has
+run on hardware yet. Next: see both work with the voice assistant's first
+requests.*
+
 *Last updated: 2026-12-08 -- fixed the landing learner's truncated training
 shift, which left doses about 0.045g high, and the recording of failed grinds
 and `completed_at` (AR-084). Next: re-check the landing bias after about 30

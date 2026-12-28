@@ -25,10 +25,10 @@
 
 namespace {
 
-/** True unless Dosing task is mid-grind, in which case an OTA start must be refused. */
+/** True unless a dose is running or accepted, in which case an OTA start must be refused. */
 bool otaSafeToStart() {
   EventBits_t bits = xEventGroupGetBits(g_sys_events);
-  return (bits & kDosingActiveBit) == 0;
+  return (bits & kDosingActiveBit) == 0 && !g_dose_gate.claimed();
 }
 
 constexpr const char *kApName = "Eureka setup";  ///< WiFiManager AP name.
@@ -39,6 +39,7 @@ constexpr uint16_t kOtaPort = 3232;
 
 constexpr size_t kMaxWsClients = 4;  ///< One connection cap, enforced in one place.
 
+constexpr const char *kDeviceBusy = "device busy";
 constexpr const char *kGramsOutOfRange = "grams out of range (0, 50]";  ///< Keep in step with kMaxDoseGrams.
 
 AsyncWebServer g_server(SERVER_PORT);
@@ -197,6 +198,26 @@ void sendRawRead(AsyncWebSocketClient *client, uint32_t request_id) {
   client->text(out);
 }
 
+/** What became of a validated dose request. */
+enum class DoseSubmit : uint8_t { ACCEPTED, BUSY, QUEUE_FULL };
+
+/** Hands a dose to Dosing task, but only if it is certain to be started. */
+DoseSubmit submitDose(const DoseRequest &req) {
+  if (!g_dose_gate.claim()) {
+    return DoseSubmit::BUSY;
+  }
+  // Checked after claiming: an OTA start sets its bit and then looks for a claim.
+  if (xEventGroupGetBits(g_sys_events) & kOtaInProgressBit) {
+    g_dose_gate.release();
+    return DoseSubmit::BUSY;
+  }
+  if (xQueueSend(g_dose_request_q, &req, 0) != pdTRUE) {
+    g_dose_gate.release();
+    return DoseSubmit::QUEUE_FULL;
+  }
+  return DoseSubmit::ACCEPTED;
+}
+
 /**
  * Parses one inbound WS text frame and dispatches "settings_write" /
  * "dose_request". Network task only does cheap syntactic validation
@@ -253,8 +274,10 @@ void handleWsMessage(AsyncWebSocketClient *client, const uint8_t *data, size_t l
     }
     DoseRequest req{grams, request_id != 0 ? request_id : g_next_dose_request_id++,
                      doc["discard_training"] | false};
-    if (xQueueSend(g_dose_request_q, &req, 0) != pdTRUE) {
-      sendError(client, "dose queue full, try again", request_id);
+    switch (submitDose(req)) {
+      case DoseSubmit::ACCEPTED: break;
+      case DoseSubmit::BUSY: sendError(client, kDeviceBusy, request_id); break;
+      case DoseSubmit::QUEUE_FULL: sendError(client, "dose queue full, try again", request_id); break;
     }
     return;
   }
@@ -306,12 +329,14 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
 
 /** ArduinoOTA onStart callback: a backstop refusal while grinding, otherwise begins the flash. */
 void handleOtaStart() {
+  // Set before the check, so a dose request arriving now sees the flash and is refused.
+  xEventGroupSetBits(g_sys_events, kOtaInProgressBit);
   if (!otaSafeToStart()) {
+    xEventGroupClearBits(g_sys_events, kOtaInProgressBit);
     Serial.println("[Network] OTA refused: grind in progress");
     Update.abort();
     return;
   }
-  xEventGroupSetBits(g_sys_events, kOtaInProgressBit);
   Serial.println("[Network] OTA starting");
   DisplayCommand cmd{};
   cmd.mode = DisplayMode::OTA_UPDATE;
@@ -426,10 +451,12 @@ void handleGetDosage(AsyncWebServerRequest *request) {
   bool discard_training = request->hasParam("discard_training") &&
                            request->getParam("discard_training")->value() == "true";
   DoseRequest req{grams, g_next_dose_request_id++, discard_training};
-  if (xQueueSend(g_dose_request_q, &req, 0) != pdTRUE) {
-    doc["error"] = "device busy, try again";
+  DoseSubmit result = submitDose(req);
+  if (result != DoseSubmit::ACCEPTED) {
+    bool busy = result == DoseSubmit::BUSY;
+    doc["error"] = busy ? kDeviceBusy : "device busy, try again";
     serializeJson(doc, out);
-    request->send(503, "application/json", out);
+    request->send(busy ? 409 : 503, "application/json", out);
     return;
   }
 

@@ -2332,3 +2332,11 @@ Format per entry:
 - **Fix**: the shift is limited in grams (rate times the clamp) and recorded as applied. The persisted learner state is kept and converges from there over a few tens of sessions.
 - **Also fixed**: a hard-timeout grind delivering under half the target no longer trains the rate or coast; sessions end `timed_out` or, with the cup removed, `aborted` with no final weight; `completed_at` is the database's clock (the device never set its own, so rows read 1970).
 - **Open**: confirm on real grinds after about 30 shots. Rows written before the fix keep their 1970 dates and `completed` outcomes. `CoastModel` still has uncapped precision.
+
+### AR-085 — Network dose requests answered "accepted" and then dropped
+
+- **Area**: DosingTask, NetworkTask, lib/Messaging (`DoseGate`)
+- **Status**: fixed in code, host tests pass, flashed; not yet exercised on the device
+- **What**: Dosing task dropped requests outside IDLE, including in SCREENSAVER, after Network task had already answered "accepted". An OTA flash leaves Dosing in IDLE, so a request could also start the grinder mid-flash.
+- **Fix**: Network task claims `DoseGate` before answering; a pending claim blocks button-started doses and OTA starts. Refusals are "device busy".
+- **Limit**: "accepted" means the dose starts. It can still end without grinding if the pre-dose tare never settles, or be cancelled at the grinder.

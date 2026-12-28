@@ -18,6 +18,7 @@
 #include <freertos/event_groups.h>
 #include <freertos/queue.h>
 
+#include "DoseGate.h"
 #include "Messages.h"
 
 // Scale -> Dosing.
@@ -44,6 +45,7 @@ extern QueueHandle_t g_telemetry_q;
 // Network -> Dosing.
 constexpr UBaseType_t kDoseRequestQueueDepth = 2;
 extern QueueHandle_t g_dose_request_q;
+extern DoseGate g_dose_gate;  ///< Claimed by Network before it queues a request.
 
 // Dosing -> Scale: explicit hardware re-tare, once per dose.
 constexpr UBaseType_t kTareRequestQueueDepth = 2;

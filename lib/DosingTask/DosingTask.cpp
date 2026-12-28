@@ -170,6 +170,12 @@ void transitionTo(DosingState next) {
     g_last_activity_ms = g_state_entered_ms;
   }
   setDosingActiveBit();
+  // After the active bit, so a starting dose is never invisible to the OTA check.
+  if (next == DosingState::IDLE || next == DosingState::SCREENSAVER) {
+    g_dose_gate.open();
+  } else {
+    g_dose_gate.close();
+  }
 }
 
 /** Sets the dose target, which is also where the main grind aims. */
@@ -450,16 +456,20 @@ bool drainScaleSamples() {
   return got_sample;
 }
 
-/** Starts a manual/API dose; only actionable while idle. */
+/** Starts the network dose Network task claimed the gate for. */
 void handleDoseRequests() {
   DoseRequest dose;
   while (xQueueReceive(g_dose_request_q, &dose, 0) == pdTRUE) {
-    if (g_state == DosingState::IDLE && dose.requested_grams > 0.0f &&
+    if (!isSessionActive(g_state) && dose.requested_grams > 0.0f &&
         dose.requested_grams <= kMaxDoseGrams) {
       g_is_double = false;
       g_session_discard_training = dose.discard_training;
       setSessionTarget(dose.requested_grams);
       transitionTo(DosingState::TARE);
+    }
+    g_dose_gate.consume();
+    if (!isSessionActive(g_state)) {
+      g_dose_gate.open();
     }
   }
 }
@@ -488,6 +498,9 @@ void handleButtonPress(const ButtonPress &press) {
     case DosingState::IDLE:
     case DosingState::SCREENSAVER:
       if (press.button == ButtonId::LEFT || press.button == ButtonId::RIGHT) {
+        if (!g_dose_gate.close()) {
+          break;  // An accepted network dose takes precedence.
+        }
         g_is_double = press.button == ButtonId::RIGHT;
         g_pending_confirm_button = press.button;
         // Preview the real target now so CONFIRM never shows a stale value.

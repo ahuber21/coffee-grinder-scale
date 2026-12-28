@@ -7,6 +7,7 @@ QueueHandle_t g_button_edge_q = nullptr;
 QueueHandle_t g_button_press_q = nullptr;
 QueueHandle_t g_telemetry_q = nullptr;
 QueueHandle_t g_dose_request_q = nullptr;
+DoseGate g_dose_gate;
 QueueHandle_t g_tare_request_q = nullptr;
 QueueHandle_t g_tare_result_q = nullptr;
 QueueHandle_t g_settings_mailbox_scale = nullptr;
